@@ -11,6 +11,7 @@ Key Features:
 - Memory and timeout monitoring
 """
 
+import json
 import os
 import tempfile
 import time
@@ -72,7 +73,12 @@ class ExportPerformanceConfig(users_profile_utils.BasePerformanceConfig):
         enable_memory_monitoring: bool = True,
         timeout_seconds: int = 3600,
     ):
-        super().__init__(batch_size, max_memory_mb, enable_memory_monitoring, timeout_seconds)
+        super().__init__(
+            batch_size=batch_size,
+            max_memory_mb=max_memory_mb,
+            timeout_seconds=timeout_seconds,
+            enable_memory_monitoring=enable_memory_monitoring,
+        )
         self.compression_level = compression_level
         self.chunk_size = chunk_size
 
@@ -398,6 +404,11 @@ class ExportService:
         """
         Collect and write large components in chunks.
 
+        Reads one activity at a time and buffers its items as JSON
+        text. Streams of a long activity take many times more memory
+        as Python objects, which would exceed the memory limit after
+        a few hundred activities.
+
         Args:
             zipf: ZipFile instance to write to.
             component_key: Component type identifier.
@@ -405,31 +416,30 @@ class ExportService:
             crud_func: CRUD function to fetch data.
             activity_ids: List of activity IDs.
             user_activities: List of activity objects.
-            batch_size: Number of items per batch.
+            batch_size: Number of items per file.
         """
-        chunk_buffer = []
+        chunk_buffer: list[str] = []
         file_counter = 0
         max_items_per_file = batch_size
         total_items = 0
 
-        # Collect component data in batches
-        for i in range(0, len(activity_ids), batch_size):
-            batch_ids = activity_ids[i : i + batch_size]
-            batch_activities = user_activities[i : i + batch_size]
+        activities_by_id = {activity.id: activity for activity in user_activities}
 
+        for index, activity_id in enumerate(activity_ids, 1):
             users_profile_utils.check_memory_usage(
-                f"{component_key} batch {i // batch_size + 1}",
+                f"{component_key} activity {index}",
                 self.performance_config.max_memory_mb,
                 self.performance_config.enable_memory_monitoring,
             )
 
             try:
-                data = crud_func(batch_ids, self.user_id, self.db, batch_activities)
+                data = crud_func([activity_id], self.user_id, self.db, [activities_by_id[activity_id]])
                 if data:
-                    # Convert to dicts and add to chunk buffer
-                    batch_dicts = [users_profile_utils.sqlalchemy_obj_to_dict(item) for item in data]
-                    chunk_buffer.extend(batch_dicts)
-                    total_items += len(batch_dicts)
+                    chunk_buffer.extend(
+                        json.dumps(users_profile_utils.sqlalchemy_obj_to_dict(item), default=str, ensure_ascii=False)
+                        for item in data
+                    )
+                    total_items += len(data)
 
                     # Write chunks to ZIP when buffer reaches max size
                     while len(chunk_buffer) >= max_items_per_file:
@@ -441,7 +451,7 @@ class ExportService:
                         extension = base_filename.rsplit(".", 1)[1] if "." in base_filename else "json"
                         chunk_filename = f"{base_name}_{file_counter:03d}.{extension}"
 
-                        users_profile_utils.write_json_to_zip(zipf, chunk_filename, chunk_to_write, self.counts)
+                        users_profile_utils.write_json_items_to_zip(zipf, chunk_filename, chunk_to_write, self.counts)
                         file_counter += 1
 
                         core_logger.print_to_log(
@@ -451,22 +461,17 @@ class ExportService:
 
             except Exception as err:
                 core_logger.print_to_log(
-                    f"Failed to collect batch for {component_key}: {err}",
+                    f"Failed to collect {component_key} of activity {activity_id}: {err}",
                     "error",
                     exc=err,
                 )
                 raise DataCollectionError(f"Failed to collect {component_key}: {err}") from err
 
-            core_logger.print_to_log(
-                f"Processed {component_key} batch {i // batch_size + 1} ({len(batch_ids)} activities)",
-                "info",
-            )
-
         # Write remaining data in buffer
         if chunk_buffer:
             if file_counter == 0:
                 # Only one chunk, use original filename
-                users_profile_utils.write_json_to_zip(zipf, base_filename, chunk_buffer, self.counts)
+                users_profile_utils.write_json_items_to_zip(zipf, base_filename, chunk_buffer, self.counts)
                 core_logger.print_to_log(
                     f"Written {len(chunk_buffer)} {component_key} items to single file",
                     "info",
@@ -477,7 +482,7 @@ class ExportService:
                 extension = base_filename.rsplit(".", 1)[1] if "." in base_filename else "json"
                 chunk_filename = f"{base_name}_{file_counter:03d}.{extension}"
 
-                users_profile_utils.write_json_to_zip(zipf, chunk_filename, chunk_buffer, self.counts)
+                users_profile_utils.write_json_items_to_zip(zipf, chunk_filename, chunk_buffer, self.counts)
                 file_counter += 1
                 core_logger.print_to_log(
                     f"Written final chunk for {component_key} ({len(chunk_buffer)} items)",

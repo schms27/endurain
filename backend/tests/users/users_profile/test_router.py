@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 import auth.mfa.schema as mfa_schema
 import core.config as core_config
+import users.users.schema as users_schema
 import users.users_profile.exceptions as profile_exceptions
 
 PREFIX = core_config.ROOT_PATH + "/profile"  # /api/v1/profile
@@ -574,6 +575,25 @@ class TestExportProfileData:
         assert "mfa_secret" not in passed_dict
         assert "access_type" not in passed_dict
         assert passed_dict["name"] == "Test"
+
+    @patch("users.users_profile.router.profile_export_service.ExportService")
+    @patch("users.users_profile.router.users_crud.get_user_by_id")
+    def test_user_schema_is_exported(self, mock_get_user, mock_export_service, profile_client):
+        """The CRUD function returns a schema, not a database row."""
+        mock_get_user.return_value = users_schema.UsersRead.model_validate(_make_user_mock())
+        mock_instance = mock_export_service.return_value
+        mock_instance.performance_config.timeout_seconds = 1800
+        mock_instance.generate_export_archive.return_value = iter([b"data"])
+
+        response = profile_client.get(PREFIX + "/export")
+
+        assert response.status_code == 200
+        call = mock_instance.generate_export_archive.call_args
+        assert call.args[0]["username"] == "testuser"
+        assert call.args[0]["gender"] == "unspecified"
+        assert "access_type" not in call.args[0]
+        assert "active" not in call.args[0]
+        assert call.kwargs["timeout_seconds"] == 1800
 
     @pytest.mark.parametrize(
         "exception_cls,expected_status",

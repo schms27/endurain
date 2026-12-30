@@ -1,6 +1,7 @@
 """Tests for profile data export service."""
 
 import io
+import json
 import zipfile
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import core.config as core_config
+import health.health_weight.schema as health_weight_schema
 import users.users_profile.export_service as profile_export_service
 import users.users_profile.utils as profile_utils
 from users.users_profile.exceptions import (
@@ -56,6 +58,8 @@ class TestExportPerformanceConfig:
         assert config.max_memory_mb == 1024
         assert config.compression_level == 6
         assert config.chunk_size == 8192
+        assert config.timeout_seconds == 3600
+        assert config.enable_memory_monitoring is True
 
     def test_get_auto_config_uses_low_tier(self, monkeypatch) -> None:
         monkeypatch.setattr(
@@ -875,7 +879,7 @@ class TestExportServiceCollectComponentChunkedDetailed:
 
             with (
                 patch.object(profile_utils, "sqlalchemy_obj_to_dict", return_value={"id": 1}),
-                patch.object(profile_utils, "write_json_to_zip") as mock_write,
+                patch.object(profile_utils, "write_json_items_to_zip") as mock_write,
             ):
                 service._collect_and_write_component_chunked(
                     z,
@@ -899,7 +903,7 @@ class TestExportServiceCollectComponentChunkedDetailed:
 
             with (
                 patch.object(profile_utils, "sqlalchemy_obj_to_dict", return_value={"id": 1}),
-                patch.object(profile_utils, "write_json_to_zip") as mock_write,
+                patch.object(profile_utils, "write_json_items_to_zip") as mock_write,
             ):
                 service._collect_and_write_component_chunked(
                     z,
@@ -921,7 +925,7 @@ class TestExportServiceCollectComponentChunkedDetailed:
 
             with (
                 patch.object(profile_utils, "sqlalchemy_obj_to_dict", return_value={"id": 1}),
-                patch.object(profile_utils, "write_json_to_zip") as mock_write,
+                patch.object(profile_utils, "write_json_items_to_zip") as mock_write,
             ):
                 service._collect_and_write_component_chunked(
                     z,
@@ -934,6 +938,37 @@ class TestExportServiceCollectComponentChunkedDetailed:
                 )
 
             assert mock_write.call_count == 2
+
+    def test_chunked_reads_one_activity_at_a_time(self) -> None:
+        """Parts hold every item as JSON, and activities are never loaded together."""
+        buf = io.BytesIO()
+        requested: list[list[int]] = []
+
+        def read_weights(ids, _user_id, _db, activities):
+            requested.append(ids)
+            assert [activity.id for activity in activities] == ids
+            return [
+                health_weight_schema.HealthWeightRead(id=ids[0] * 10 + n, user_id=1, date="2027-06-20", weight=70.5)
+                for n in range(2)
+            ]
+
+        with zipfile.ZipFile(buf, "w") as z:
+            self._make_service(batch_size=10)._collect_and_write_component_chunked(
+                z,
+                "laps",
+                "data/activity_laps.json",
+                read_weights,
+                [1, 2, 3],
+                [_make_activity_mock(1), _make_activity_mock(2), _make_activity_mock(3)],
+                4,
+            )
+
+        assert requested == [[1], [2], [3]]
+        with zipfile.ZipFile(buf) as z:
+            parts = [json.loads(z.read(f"data/activity_laps_{n:03d}.json")) for n in range(2)]
+        assert [[item["id"] for item in part] for part in parts] == [[10, 11, 20, 21], [30, 31]]
+        assert parts[0][0]["date"] == "2027-06-20"
+        assert parts[0][0]["weight"] == 70.5
 
     def test_chunked_empty_result_writes_empty_file(self) -> None:
         """No items collected -> empty file written (lines 464-469)."""
