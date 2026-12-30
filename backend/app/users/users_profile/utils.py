@@ -13,6 +13,7 @@ import zipfile
 from typing import Any, TypeVar
 
 import psutil
+from pydantic import BaseModel
 
 import core.logger as core_logger
 from users.users_profile.exceptions import (
@@ -88,14 +89,17 @@ class BasePerformanceConfig:
 # Export utility functions
 def sqlalchemy_obj_to_dict(obj: Any) -> dict[str, Any]:
     """
-    Convert SQLAlchemy object to dictionary.
+    Convert SQLAlchemy object or Pydantic schema to dictionary.
 
     Args:
-        obj: SQLAlchemy model instance or other object.
+        obj: SQLAlchemy model instance, Pydantic schema or
+            other object. CRUD functions return schemas.
 
     Returns:
-        Dictionary with column names and values.
+        Dictionary with column or field names and values.
     """
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(mode="json")
     if hasattr(obj, "__table__"):
         return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
     return obj
@@ -125,6 +129,29 @@ def write_json_to_zip(
         filename,
         json.dumps(data, default=str, ensure_ascii=ensure_ascii),
     )
+
+
+def write_json_items_to_zip(
+    zipf: zipfile.ZipFile,
+    filename: str,
+    items: list[str],
+    counts: dict[str, int],
+) -> None:
+    """
+    Write already serialized JSON items as one JSON array.
+
+    Args:
+        zipf: ZipFile instance to write to.
+        filename: Name of file in ZIP.
+        items: Items, each serialized as JSON.
+        counts: Dictionary to update with item counts.
+    """
+    counts[filename.split("/")[-1].replace(".json", "")] = len(items)
+    with zipf.open(filename, "w") as entry:
+        entry.write(b"[")
+        for index, item in enumerate(items):
+            entry.write((", " + item if index else item).encode("utf-8"))
+        entry.write(b"]")
 
 
 def check_timeout(

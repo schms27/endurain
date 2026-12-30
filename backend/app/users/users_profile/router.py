@@ -595,7 +595,10 @@ async def export_profile_data(
 
     try:
         return StreamingResponse(
-            export_service.generate_export_archive(user_dict),
+            export_service.generate_export_archive(
+                user_dict,
+                timeout_seconds=export_service.performance_config.timeout_seconds,
+            ),
             media_type="application/zip",
             headers=headers,
         )
